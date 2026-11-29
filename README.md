@@ -1,5 +1,13 @@
 # 라즈베리파이 FastAPI 출고 서버
 
+## ESP32 라인트레이서 상자 운반 (선택)
+
+`USE_LINE_TRACER=true`이면 마지막 물건을 담은 뒤 `box_moving`(라인트레이서 운반 중)으로 전환합니다. ESP32가 `GET /devices/tracer/commands/next`를 1초마다 조회하고, 복귀·빈 상자 준비 후 `POST /devices/tracer/commands/{command_id}/complete`로 성공을 보고하면 주문을 완료합니다. 인증은 `X-Device-Key`와 기존 `DEVICE_KEY`를 사용하며 ROS 릴레이는 변경하지 않습니다.
+
+`TRACER_TIMEOUT_SECONDS` 기본값은 600초, `TRACER_DEVICE_NAME` 기본값은 `tracer`입니다. 운반 실패·시간 초과는 시스템 fault 없이 `waiting_box`로 전환해 기존 `/box-ready`로 수동 완료합니다. 다음 주문은 관리자가 `/start`해야 합니다. 활성화 시 호환용 `/orders`, `/orders/batch`도 `waiting`으로 접수하고, 재시작 때 남아 있던 `queued` 주문은 `waiting`으로 바꿉니다.
+
+기본 `USE_LINE_TRACER=false`에서는 아래의 기존 상자 확인·호환 API 동작을 유지합니다. ESP32 요청·응답, 관리자앱 변경, 라즈베리파이 적용, 별도 모의 서버에서의 curl 시험은 [라인트레이서 전달 문서](LINE_TRACER_HANDOFF.txt)를 참조하세요.
+
 ## ROS2 토픽으로 세 노트북 연결
 
 서버의 `tools/picking_server.py`가 기존 HTTP 장치 명령과 ROS2 토픽 규약 v1을 연결합니다.

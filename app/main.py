@@ -3,7 +3,9 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -81,8 +83,12 @@ class Result(StrictModel):
     detail: str = Field(default="", max_length=500)
 
 
+class TracerResult(StrictModel):
+    success: bool = Field(strict=True)
+    message: str = Field(default="", max_length=500)
 
-STATUS_TEXT = {"waiting": "작업 시작 대기", "queued": "접수 대기", "running": "출고 처리 중", "waiting_box": "상자를 치우고 새 상자를 놓아 주세요", "completed": "출고 완료", "failed": "처리 실패"}
+
+STATUS_TEXT = {"waiting": "작업 시작 대기", "queued": "접수 대기", "running": "출고 처리 중", "box_moving": "라인트레이서 운반 중", "waiting_box": "상자를 치우고 새 상자를 놓아 주세요", "completed": "출고 완료", "failed": "처리 실패"}
 
 
 def progress_events(order, simulation):
@@ -115,10 +121,26 @@ def progress_events(order, simulation):
             events.append({"id": cmd["id"] + ":failed", "command_id": cmd["id"],
                            "device": cmd["device"], "kind": "failed", "simulation": mock,
                            "message": prefix + f"{label}: {device} 작업이 실패 또는 중단되었습니다."})
+    for cmd in order.get('tracer_commands', []):
+        base = {'command_id': cmd['id'], 'device': cmd['device'], 'simulation': simulation}
+        events.append(dict(base, id=cmd['id'] + ':prepared', kind='tracer_prepared',
+                           message='라인트레이서 상자 운반 명령을 준비했습니다.'))
+        if cmd['dispatched_at'] is not None:
+            events.append(dict(base, id=cmd['id'] + ':sent', kind='tracer_delivered',
+                               message='라인트레이서가 상자 운반 명령을 가져갔습니다.'))
+        if cmd['status'] in ('completed', 'failed', 'expired'):
+            message = {'completed': '라인트레이서의 복귀·빈 상자 준비 완료 보고를 받았습니다.',
+                       'failed': '라인트레이서 운반 실패: 관리자 상자 준비 확인을 기다립니다.',
+                       'expired': '라인트레이서 시간 초과: 관리자 상자 준비 확인을 기다립니다.'}[cmd['status']]
+            events.append(dict(base, id=cmd['id'] + ':result', kind='tracer_' + cmd['status'],
+                               message=message))
     if order["status"] == "completed":
         mock = bool(events) and all(e["simulation"] for e in events)
         events.append({"id": order["id"] + ":completed", "kind": "order_completed", "simulation": mock,
                        "message": ("[모의 실행] " if mock else "") + f'{order["customer_id"]} 주문자의 물품을 출고시켰습니다.'})
+    elif order["status"] == "box_moving":
+        events.append({'id': order['id'] + ':box_moving', 'kind': 'box_moving',
+                       'message': '라인트레이서 운반 중: 출고 구역에서 상자를 교체한 뒤 복귀 보고를 기다립니다.'})
     elif order["status"] == "waiting_box":
         events.append({'id': order['id'] + ':waiting_box', 'kind': 'box_replacement_required',
                        'message': '물품 이송이 끝났습니다. 상자를 치우고 새 상자를 놓은 뒤 준비 완료를 눌러 주세요.'})
@@ -139,6 +161,14 @@ def create_app(db_path=None, simulation=None):
     device_key = os.getenv("DEVICE_KEY", "")
     clear_orders_on_start = os.getenv("CLEAR_ORDERS_ON_START", "false").lower() == "true"
     require_box_confirmation = os.getenv('REQUIRE_BOX_CONFIRMATION', 'true').lower() == 'true'
+    use_line_tracer = os.getenv('USE_LINE_TRACER', 'false').lower() == 'true'
+    tracer_timeout = float(os.getenv('TRACER_TIMEOUT_SECONDS', '600'))
+    if not math.isfinite(tracer_timeout) or tracer_timeout <= 0:
+        raise ValueError('TRACER_TIMEOUT_SECONDS must be finite and positive')
+    tracer_device = os.getenv('TRACER_DEVICE_NAME', 'tracer')
+    if (not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,63}', tracer_device)
+            or tracer_device in ('motor', 'camera', 'robot')):
+        raise ValueError('TRACER_DEVICE_NAME must be a distinct URL-safe device name')
     monitor_events = deque(maxlen=2000)
     monitor_instance = str(uuid4())
     monitor_sequence = 0
@@ -177,16 +207,44 @@ def create_app(db_path=None, simulation=None):
     async def device_auth(x_device_key: str = Header(default="")):
         auth(device_key, x_device_key)
 
+    async def tracer_auth(x_device_key: str = Header(default="")):
+        # Unlike the legacy automatic simulator, LAN tracer APIs always require
+        # a configured device key; an application key is never a substitute.
+        if not device_key:
+            raise HTTPException(401, 'Device key is not configured')
+        auth(device_key, x_device_key)
+
+    def complete_box(db, order, now, source='manual'):
+        db.execute("UPDATE orders SET status='completed', box_ready_at=? WHERE id=?",
+                   (now, order['id']))
+        emit('box_ready', '새 상자 준비 완료 신호 수신 → 다음 주문 진행 허용',
+             order_id=order['id'], customer_id=order['customer_id'], source=source)
+
+    def expire_tracer_commands(db, now):
+        for command in db.execute(
+                "SELECT * FROM tracer_commands WHERE status='pending' AND expires_at<=?",
+                (now,)).fetchall():
+            db.execute("UPDATE tracer_commands SET status='expired', completed_at=?, "
+                       "failure_reason='line tracer timeout' WHERE id=?", (now, command['id']))
+            db.execute("UPDATE orders SET status='waiting_box', error='line tracer timeout' "
+                       "WHERE id=? AND status='box_moving'", (command['order_id'],))
+            emit('tracer_timeout', '라인트레이서 시간 초과 → 수동 상자 준비 확인 대기',
+                 order_id=command['order_id'], command_id=command['id'], device=command['device'])
+
     def fault(db, detail):
+        # Picking faults and tracer fallback use separate command/state paths.
         db.execute("UPDATE system SET fault=?", (detail,))
         db.execute("UPDATE orders SET status='failed', error=? WHERE status='running'", (detail,))
         db.execute("UPDATE commands SET status='failed' WHERE status='pending'")
 
     def tick():
         with connect() as db:
+            # This deadline is independent of the motor/camera/robot timeout,
+            # and can fall back to manual confirmation without setting fault.
+            expire_tracer_commands(db, time.time())
             if db.execute("SELECT fault FROM system").fetchone()[0]:
                 return
-            if db.execute("SELECT 1 FROM orders WHERE status='waiting_box'").fetchone():
+            if db.execute("SELECT 1 FROM orders WHERE status IN ('waiting_box', 'box_moving')").fetchone():
                 return
             command = db.execute("SELECT * FROM commands WHERE status='pending'").fetchone()
             if command:
@@ -205,6 +263,16 @@ def create_app(db_path=None, simulation=None):
             items = json.loads(order["items"])
             index, picked, stage = order["item_index"], order["picked"], order["stage"]
             if index >= len(items):
+                if use_line_tracer:
+                    command_id, now = str(uuid4()), time.time()
+                    db.execute("INSERT INTO tracer_commands "
+                               "(id,order_id,device,action,issued_at,expires_at,status) "
+                               "VALUES (?,?,?,'deliver_box',?,?,'pending')",
+                               (command_id, order['id'], tracer_device, now, now + tracer_timeout))
+                    db.execute("UPDATE orders SET status='box_moving' WHERE id=?", (order['id'],))
+                    emit('box_moving', STATUS_TEXT['box_moving'], order_id=order['id'],
+                         customer_id=order['customer_id'], command_id=command_id, device=tracer_device)
+                    return
                 db.execute("UPDATE orders SET status=? WHERE id=?",
                            ('waiting_box' if require_box_confirmation else 'completed', order['id']))
                 emit('waiting_box' if require_box_confirmation else 'order_completed',
@@ -290,6 +358,17 @@ def create_app(db_path=None, simulation=None):
                         payload TEXT, status TEXT, created REAL, result TEXT);
                     CREATE TABLE IF NOT EXISTS system (fault TEXT);
                     CREATE TABLE IF NOT EXISTS app_inventor_requests (id TEXT PRIMARY KEY, digest TEXT NOT NULL);
+                    CREATE TABLE IF NOT EXISTS tracer_commands (
+                        id TEXT PRIMARY KEY, order_id TEXT NOT NULL UNIQUE,
+                        device TEXT NOT NULL, action TEXT NOT NULL,
+                        issued_at REAL NOT NULL, expires_at REAL NOT NULL,
+                        status TEXT NOT NULL, dispatched_at REAL, completed_at REAL,
+                        result TEXT, failure_reason TEXT, late_result TEXT, late_received_at REAL);
+                    CREATE INDEX IF NOT EXISTS tracer_pending ON tracer_commands(status, expires_at);
+                    CREATE TABLE IF NOT EXISTS tracer_devices (device TEXT PRIMARY KEY, last_seen REAL NOT NULL);
+                    CREATE TABLE IF NOT EXISTS tracer_late_reports (
+                        command_id TEXT NOT NULL, result TEXT NOT NULL, received_at REAL NOT NULL,
+                        PRIMARY KEY(command_id, result));
                     INSERT INTO system SELECT NULL WHERE NOT EXISTS (SELECT 1 FROM system);
                 """)
                 command_columns = {row["name"] for row in db.execute("PRAGMA table_info(commands)")}
@@ -323,15 +402,23 @@ def create_app(db_path=None, simulation=None):
                     db.execute("INSERT INTO migrations VALUES (?)", (migration,))
                 db.execute("UPDATE orders SET configuration=? WHERE configuration IS NULL",
                            (config.model_dump_json(),))
+                # A box_moving order keeps its original HTTP command/expiry;
+                # it is not an interrupted robot picking operation.
                 if db.execute("SELECT 1 FROM orders WHERE status='running'").fetchone():
                     fault(db, "서버 재시작: 장치 위치 및 실제 출고 수량을 확인하세요")
                 if clear_orders_on_start:
+                    db.execute("DELETE FROM tracer_late_reports")
+                    db.execute("DELETE FROM tracer_commands")
                     db.execute("DELETE FROM commands")
                     db.execute("DELETE FROM orders")
                     db.execute("DELETE FROM app_inventor_requests")
                     if automatic_simulation:
                         db.execute("UPDATE system SET fault=NULL")
                     logging.warning("서버 시작: 이전 주문·명령·요청 중복 확인 기록을 삭제했습니다")
+                if use_line_tracer:
+                    # Existing legacy queued orders must also wait for an
+                    # explicit /start when switching to the tracer workflow.
+                    db.execute("UPDATE orders SET status='waiting' WHERE status='queued'")
             task = asyncio.create_task(worker())
             app.state.worker = task
             try:
@@ -399,15 +486,21 @@ def create_app(db_path=None, simulation=None):
                     'worker_alive': not app.state.worker.done(),
                     'orders': [dict(row) for row in db.execute(
                         "SELECT id AS order_id, customer_id, status FROM orders "
-                        "WHERE status IN ('running', 'waiting_box') ORDER BY rowid")]}
+                        "WHERE status IN ('running', 'waiting_box', 'box_moving') ORDER BY rowid")]}
 
     @app.get("/health")
     async def health():
         with connect() as db:
+            seen = db.execute('SELECT last_seen FROM tracer_devices WHERE device=?',
+                              (tracer_device,)).fetchone()
+            last_seen = seen['last_seen'] if seen else None
             return {"mode": "simulation" if simulation else "real",
                     **({'device_transport': 'topics'} if device_transport == 'topics' else {}),
                     "fault": db.execute("SELECT fault FROM system").fetchone()[0],
-                    "worker_alive": not app.state.worker.done()}
+                    "worker_alive": not app.state.worker.done(),
+                    "use_line_tracer": use_line_tracer,
+                    "tracer_last_seen": last_seen,
+                    "tracer_online": last_seen is not None and 0 <= time.time() - last_seen <= 5}
 
     @app.get("/items", dependencies=[Depends(user_auth)])
     async def items():
@@ -426,14 +519,18 @@ def create_app(db_path=None, simulation=None):
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         with connect() as db:
-            if db.execute("SELECT 1 FROM orders WHERE status IN ('waiting', 'queued', 'running', 'waiting_box')").fetchone():
+            if db.execute("SELECT 1 FROM orders WHERE status IN ('waiting', 'queued', 'running', 'waiting_box', 'box_moving')").fetchone():
                 raise HTTPException(409, "대기 및 진행 주문을 모두 처리한 뒤 설정을 변경하세요")
             if db.execute("SELECT fault FROM system").fetchone()[0]:
                 raise HTTPException(409, "장치 오류를 복구한 뒤 설정을 변경하세요")
             db.execute("UPDATE configuration SET body=?", (config.model_dump_json(),))
         return config
 
-    def enqueue(orders, batch_identity=None, status="queued"):
+    def enqueue(orders, batch_identity=None, status=None):
+        if status is None:
+            # App Inventor already requests waiting explicitly. With a tracer,
+            # legacy submissions must likewise wait for the administrator.
+            status = 'waiting' if use_line_tracer else 'queued'
         results = []
         accepted = []
         with connect() as db:
@@ -518,7 +615,17 @@ def create_app(db_path=None, simulation=None):
             data["items"] = json.loads(data["items"])
             data["configuration"] = json.loads(data["configuration"])
             data["commands"] = [dict(c) for c in db.execute("SELECT * FROM commands WHERE order_id=? ORDER BY rowid", (order_id,))]
+            data['tracer_commands'] = [dict(c) for c in db.execute(
+                'SELECT * FROM tracer_commands WHERE order_id=? ORDER BY rowid', (order_id,))]
+            for command in data['tracer_commands']:
+                for field in ('result', 'late_result'):
+                    command[field] = json.loads(command[field]) if command[field] is not None else None
+                command['late_reports'] = [
+                    {'result': json.loads(r['result']), 'received_at': r['received_at']}
+                    for r in db.execute('SELECT result,received_at FROM tracer_late_reports '
+                                        'WHERE command_id=? ORDER BY rowid', (command['id'],))]
             data["progress"] = progress_events(data, simulation)
+            data['status_text'] = STATUS_TEXT[row['status']]
             data['box_replacement_required'] = row['status'] == 'waiting_box'
             return data
 
@@ -534,10 +641,7 @@ def create_app(db_path=None, simulation=None):
                 raise HTTPException(409, '상자 교체 대기 중인 주문이 아닙니다')
             if db.execute('SELECT fault FROM system').fetchone()[0]:
                 raise HTTPException(409, '장치 오류를 먼저 복구하세요')
-            db.execute("UPDATE orders SET status='completed', box_ready_at=? WHERE id=?",
-                       (time.time(), order_id))
-        emit('box_ready', '새 상자 준비 완료 신호 수신 → 다음 주문 진행 허용',
-             order_id=order_id, customer_id=row['customer_id'])
+            complete_box(db, row, time.time())
         return {'order_id': order_id, 'status': 'completed', 'accepted': True}
 
     @app.post('/orders/{order_id}/start', status_code=200, dependencies=[Depends(user_auth)])
@@ -555,10 +659,78 @@ def create_app(db_path=None, simulation=None):
                 raise HTTPException(409, '작업 시작 대기 중인 주문이 아닙니다')
             if db.execute('SELECT fault FROM system').fetchone()[0] or app.state.worker.done():
                 raise HTTPException(503, '장치 및 서버 상태 확인이 필요합니다')
-            if db.execute("SELECT 1 FROM orders WHERE status IN ('queued', 'running', 'waiting_box')").fetchone():
+            if db.execute("SELECT 1 FROM orders WHERE status IN ('queued', 'running', 'waiting_box', 'box_moving')").fetchone():
                 raise HTTPException(409, '진행 중이거나 상자 교체 대기 중인 주문이 있습니다')
             db.execute("UPDATE orders SET status='queued' WHERE id=?", (order_id,))
         return {'order_id': order_id, 'status': 'queued', 'accepted': True}
+
+    # Register these fixed device paths before the legacy parameterized routes.
+    # ESP32 uses a flat HTTP contract; ROS relay contracts remain unchanged.
+    @app.get(f'/devices/{tracer_device}/commands/next', dependencies=[Depends(tracer_auth)])
+    async def next_tracer_command():
+        with connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            now = time.time()
+            db.execute('INSERT INTO tracer_devices(device,last_seen) VALUES (?,?) '
+                       'ON CONFLICT(device) DO UPDATE SET last_seen=excluded.last_seen',
+                       (tracer_device, now))
+            expire_tracer_commands(db, now)
+            row = db.execute("SELECT c.* FROM tracer_commands c JOIN orders o ON o.id=c.order_id "
+                             "WHERE c.device=? AND c.status='pending' AND c.expires_at>? "
+                             "AND o.status='box_moving' ORDER BY c.rowid LIMIT 1",
+                             (tracer_device, now)).fetchone() if use_line_tracer else None
+            if row is None:
+                return {'command_id': None}
+            if row['dispatched_at'] is None:
+                db.execute('UPDATE tracer_commands SET dispatched_at=? WHERE id=?', (now, row['id']))
+                emit('tracer_delivered', '라인트레이서가 상자 운반 명령을 가져감',
+                     command_id=row['id'], order_id=row['order_id'], device=tracer_device)
+            return {'command_id': row['id'], 'order_id': row['order_id'], 'action': row['action'],
+                    'issued_at': row['issued_at'], 'expires_at': row['expires_at']}
+
+    @app.post(f'/devices/{tracer_device}/commands/{{command_id}}/complete',
+              dependencies=[Depends(tracer_auth)])
+    async def complete_tracer_command(command_id: str, result: TracerResult):
+        encoded = result.model_dump_json()
+        with connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM tracer_commands WHERE id=? AND device=?',
+                             (command_id, tracer_device)).fetchone()
+            if row is None:
+                raise HTTPException(404, 'Command not found')
+            now = time.time()
+            # Do not rely on the worker winning the race with a late HTTP POST.
+            expire_tracer_commands(db, now)
+            row = db.execute('SELECT * FROM tracer_commands WHERE id=?', (command_id,)).fetchone()
+            if row['status'] == 'expired':
+                if row['late_result'] is None:
+                    db.execute('UPDATE tracer_commands SET late_result=?,late_received_at=? WHERE id=?',
+                               (encoded, now, command_id))
+                recorded = db.execute('INSERT OR IGNORE INTO tracer_late_reports '
+                                      '(command_id,result,received_at) VALUES (?,?,?)',
+                                      (command_id, encoded, now))
+                if recorded.rowcount:
+                    emit('tracer_late_result', '라인트레이서의 늦은 결과 기록 (주문 상태 유지)',
+                         order_id=row['order_id'], command_id=command_id, success=result.success)
+                return {'ack': True, 'late': True}
+            if row['result'] is not None:
+                if row['result'] != encoded:
+                    raise HTTPException(409, 'Conflicting completion result')
+                return {'ack': True}
+            order = db.execute('SELECT * FROM orders WHERE id=?', (row['order_id'],)).fetchone()
+            if order is None or order['status'] != 'box_moving':
+                raise HTTPException(409, 'Order is not waiting for this tracer command')
+            db.execute('UPDATE tracer_commands SET status=?,result=?,completed_at=?,failure_reason=? WHERE id=?',
+                       ('completed' if result.success else 'failed', encoded, now,
+                        None if result.success else result.message or 'line tracer failed', command_id))
+            if result.success:
+                complete_box(db, order, now, source=tracer_device)
+            else:
+                db.execute("UPDATE orders SET status='waiting_box',error=? WHERE id=?",
+                           (result.message or 'line tracer failed', order['id']))
+                emit('tracer_failed', '라인트레이서 실패 → 수동 상자 준비 확인 대기',
+                     order_id=order['id'], command_id=command_id, detail=result.message)
+        return {'ack': True}
 
     @app.get("/devices/{device}/commands/next", dependencies=[Depends(device_auth)])
     async def next_command(device: Literal["motor", "camera", "robot"]):
@@ -594,7 +766,7 @@ def create_app(db_path=None, simulation=None):
     async def reset():
         # Operator must first reconcile physical state; failed orders are never retried.
         with connect() as db:
-            if db.execute("SELECT 1 FROM orders WHERE status='running'").fetchone():
+            if db.execute("SELECT 1 FROM orders WHERE status IN ('running', 'box_moving')").fetchone():
                 raise HTTPException(409, "An order is running")
             db.execute("UPDATE system SET fault=NULL")
         return {"ready": True}

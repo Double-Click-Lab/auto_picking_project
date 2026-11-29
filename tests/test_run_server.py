@@ -54,7 +54,9 @@ def test_launcher_serves_ipv4_and_ipv6_with_one_database(tmp_path):
             else:
                 pytest.fail('Server did not become ready')
             assert status == 200
-            assert health == {'mode': 'simulation', 'fault': None, 'worker_alive': True}
+            assert health == {'mode': 'simulation', 'fault': None, 'worker_alive': True,
+                              'use_line_tracer': False, 'tracer_last_seen': None,
+                              'tracer_online': False}
             assert request('[::1]', '/health') == (200, health)
             assert request('[::1]', '/orders', authenticated=False)[0] == 401
 
