@@ -15,7 +15,7 @@ import yaml
 from ament_index_python.packages import get_package_share_directory
 from mirobot_pick_place.configuration import controller_options, validate_config
 from mirobot_pick_place.mirobot_controller import MirobotController
-from mirobot_pick_place.sequence import build_plan, positions
+from mirobot_pick_place.sequence import approach_pose, build_plan, positions
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
@@ -40,14 +40,17 @@ AXES = ("x", "y", "z", "rx", "ry", "rz")
 
 
 def load_fixed_plan(path, workspace_bounds=None):
-    """Load the local plan and derive 60 mm approaches in its configured mode."""
+    """Load the plan and derive independent 60 mm PICK/PLACE approaches."""
     with open(path, "r", encoding="utf-8") as stream:
         document = yaml.safe_load(stream)
     if not isinstance(document, dict):
         raise ValueError("fixed plan root must be a YAML mapping")
-    tool_axis = document.get("tool_axis_approach")
-    if type(tool_axis) is not bool:
-        raise ValueError("fixed plan tool_axis_approach must be a YAML boolean")
+    pick_tool_axis = document.get("pick_tool_axis_approach")
+    place_tool_axis = document.get("place_tool_axis_approach")
+    if type(pick_tool_axis) is not bool:
+        raise ValueError("fixed plan pick_tool_axis_approach must be a YAML boolean")
+    if type(place_tool_axis) is not bool:
+        raise ValueError("fixed plan place_tool_axis_approach must be a YAML boolean")
     if document.get("motion_feedrate_mm_min") != 3000:
         raise ValueError("fixed plan feedrate must be exactly 3000 mm/min")
     poses = {}
@@ -73,7 +76,11 @@ def load_fixed_plan(path, workspace_bounds=None):
         raise ValueError("fixed plan approach_height_mm must be exactly 60")
     poses["approach_height"] = float(height)
     plan_poses = positions(poses["home"], poses["pick"], poses["place"],
-                           poses["approach_height"], tool_axis=tool_axis)
+                           poses["approach_height"], tool_axis=False)
+    plan_poses["pick_approach"] = approach_pose(
+        poses["pick"], poses["approach_height"], tool_axis=pick_tool_axis)
+    plan_poses["place_approach"] = approach_pose(
+        poses["place"], poses["approach_height"], tool_axis=place_tool_axis)
     if workspace_bounds is not None:
         for name in ("pick_approach", "place_approach"):
             for axis in AXES:
@@ -82,7 +89,8 @@ def load_fixed_plan(path, workspace_bounds=None):
                     raise ValueError(f"fixed plan {name}.{axis} outside configured workspace")
     poses.update(plan_poses)
     poses["motion_feedrate_mm_min"] = 3000.0
-    poses["tool_axis_approach"] = tool_axis
+    poses["pick_tool_axis_approach"] = pick_tool_axis
+    poses["place_tool_axis_approach"] = place_tool_axis
     return poses
 
 
@@ -157,10 +165,6 @@ class MirobotTopicNode(Node):
                 "config", "fixed_robot_plan.yaml")
         self.poses = load_fixed_plan(plan_path, self.controller_config["workspace_bounds"])
         if self.mode == "real":
-            if (self.controller_config["tool_axis_approach"]
-                    is not self.poses["tool_axis_approach"]):
-                raise ValueError(
-                    "real controller config tool_axis_approach must match fixed plan")
             configured_home = self.controller_config["poses"]["home"]
             if any(abs(self.poses["home"][axis] - configured_home[axis]) > 1e-9
                    for axis in AXES):

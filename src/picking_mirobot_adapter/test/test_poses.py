@@ -24,13 +24,14 @@ def test_fixed_plan_matches_final_taught_plan_and_has_ten_steps():
     ]
     assert poses["motion_feedrate_mm_min"] == 3000
     assert poses["approach_height"] == 60
-    assert poses["tool_axis_approach"] is False
+    assert poses["pick_tool_axis_approach"] is True
+    assert poses["place_tool_axis_approach"] is False
     assert poses["pick"] == {
         "x": 279.674, "y": 9.985, "z": 100.666,
         "rx": 0.0, "ry": -30.009, "rz": 0.0,
     }
-    assert poses["pick_approach"]["x"] == pytest.approx(279.674)
-    assert poses["pick_approach"]["z"] == pytest.approx(160.666)
+    assert poses["pick_approach"]["x"] == pytest.approx(249.6658, abs=0.01)
+    assert poses["pick_approach"]["z"] == pytest.approx(152.6228, abs=0.01)
     assert poses["place"] == {
         "x": -1.404, "y": -201.536, "z": 229.158,
         "rx": -90.0, "ry": 0.0, "rz": 0.0,
