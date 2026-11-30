@@ -9,8 +9,19 @@ or `/mirobot/status`, and it never controls the camera or linear motor.
 
 The plan is loaded once from `config/fixed_robot_plan.yaml`. Units follow the
 existing Mirobot controller: XYZ in millimetres and RX/RY/RZ in degrees.
-Approach distance is 60 mm along the tool axis, calculated from the saved RPY;
-feedrate is 3000 mm/min. The executed sequence is always:
+Approach is a 60 mm vertical Z offset (`tool_axis_approach: false`); feedrate
+is 3000 mm/min. The fixed coordinates match the supervised teach-terminal
+plan. The executed sequence is always:
+
+| Pose | X (mm) | Y (mm) | Z (mm) | RX (deg) | RY (deg) | RZ (deg) |
+|---|---:|---:|---:|---:|---:|---:|
+| HOME | 198.670 | 0.000 | 230.720 | 0.000 | 0.000 | 0.000 |
+| PICK | 279.674 | 9.985 | 100.666 | 0.000 | -30.009 | 0.000 |
+| PLACE | -1.404 | -201.536 | 229.158 | -90.000 | 0.000 | 0.000 |
+
+PICK_APPROACH and PLACE_APPROACH keep the corresponding contact pose and add
+60 mm to Z. The real controller configuration must contain both each contact
+pose and its derived approach pose.
 
 1. Move to configured HOME coordinates.
 2. Move to PICK_APPROACH.
@@ -37,7 +48,22 @@ node mode is rejected. Real mode requires an explicit hardware controller
 configuration accepted by the existing `validate_config`: set
 `simulation_mode: false`, `hardware_enable: true`,
 `coordinates_confirmed: true`, measured `workspace_bounds`,
-`tool_axis_approach: true`, and `poses.home` matching the fixed-plan HOME.
+`tool_axis_approach: false`, and `poses.home` matching the fixed-plan HOME.
+The workspace limits must match the separately verified real controller
+configuration; the adapter rejects any fixed contact or approach pose outside
+those limits.
+For the currently verified setup, the controller configuration must use:
+
+```yaml
+tool_axis_approach: false
+workspace_bounds:
+  x: [-50.404, 300.674]
+  y: [-230.536, 10.000]
+  z: [50.666, 300.158]
+  rx: [-100.000, 10.000]
+  ry: [-40.009, 10.000]
+  rz: [-10.000, 10.000]
+```
 Real startup never homes automatically. It holds the serial connection and
 reports fault if the robot starts in Alarm/not-Idle. After checking that the
 workspace is clear and the cup is empty, an operator can explicitly request

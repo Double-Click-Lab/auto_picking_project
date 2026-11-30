@@ -40,13 +40,14 @@ AXES = ("x", "y", "z", "rx", "ry", "rz")
 
 
 def load_fixed_plan(path, workspace_bounds=None):
-    """Load the single locally configured plan and derive its 60 mm approaches."""
+    """Load the local plan and derive 60 mm approaches in its configured mode."""
     with open(path, "r", encoding="utf-8") as stream:
         document = yaml.safe_load(stream)
     if not isinstance(document, dict):
         raise ValueError("fixed plan root must be a YAML mapping")
-    if document.get("tool_axis_approach") is not True:
-        raise ValueError("fixed plan requires tool_axis_approach: true")
+    tool_axis = document.get("tool_axis_approach")
+    if type(tool_axis) is not bool:
+        raise ValueError("fixed plan tool_axis_approach must be a YAML boolean")
     if document.get("motion_feedrate_mm_min") != 3000:
         raise ValueError("fixed plan feedrate must be exactly 3000 mm/min")
     poses = {}
@@ -72,7 +73,7 @@ def load_fixed_plan(path, workspace_bounds=None):
         raise ValueError("fixed plan approach_height_mm must be exactly 60")
     poses["approach_height"] = float(height)
     plan_poses = positions(poses["home"], poses["pick"], poses["place"],
-                           poses["approach_height"], tool_axis=True)
+                           poses["approach_height"], tool_axis=tool_axis)
     if workspace_bounds is not None:
         for name in ("pick_approach", "place_approach"):
             for axis in AXES:
@@ -81,7 +82,7 @@ def load_fixed_plan(path, workspace_bounds=None):
                     raise ValueError(f"fixed plan {name}.{axis} outside configured workspace")
     poses.update(plan_poses)
     poses["motion_feedrate_mm_min"] = 3000.0
-    poses["tool_axis_approach"] = True
+    poses["tool_axis_approach"] = tool_axis
     return poses
 
 
@@ -148,8 +149,6 @@ class MirobotTopicNode(Node):
                 raise ValueError("real mode requires hardware_enable: true")
             if not self.controller_config["coordinates_confirmed"]:
                 raise ValueError("real mode requires coordinates_confirmed: true")
-            if self.controller_config["tool_axis_approach"] is not True:
-                raise ValueError("real controller config must retain tool_axis_approach: true")
 
         plan_path = str(self.get_parameter("plan_file").value)
         if not plan_path:
@@ -158,6 +157,10 @@ class MirobotTopicNode(Node):
                 "config", "fixed_robot_plan.yaml")
         self.poses = load_fixed_plan(plan_path, self.controller_config["workspace_bounds"])
         if self.mode == "real":
+            if (self.controller_config["tool_axis_approach"]
+                    is not self.poses["tool_axis_approach"]):
+                raise ValueError(
+                    "real controller config tool_axis_approach must match fixed plan")
             configured_home = self.controller_config["poses"]["home"]
             if any(abs(self.poses["home"][axis] - configured_home[axis]) > 1e-9
                    for axis in AXES):
