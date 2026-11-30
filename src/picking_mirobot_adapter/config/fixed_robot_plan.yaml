@@ -2,9 +2,9 @@
 # Coordinates are XYZ mm and RX/RY/RZ degrees, in the existing controller frame.
 motion_feedrate_mm_min: 3000
 pick_tool_axis_approach: true
-place_tool_axis_approach: false
-approach_height_mm: 60
+place_tool_axis_approach: true
+approach_height_mm: 40
 
 home: {x: 198.670, y: 0.000, z: 230.720, rx: 0.000, ry: 0.000, rz: 0.000}
 pick: {x: 279.674, y: 9.985, z: 100.666, rx: 0.000, ry: -30.009, rz: 0.000}
-place: {x: -1.404, y: -201.536, z: 229.158, rx: -90.000, ry: 0.000, rz: 0.000}
+place: {x: 78.666, y: -131.486, z: 238.210, rx: -29.991, ry: 0.000, rz: 0.000}

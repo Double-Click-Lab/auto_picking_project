@@ -23,20 +23,23 @@ def test_fixed_plan_matches_final_taught_plan_and_has_ten_steps():
         "RETURN_HOME",
     ]
     assert poses["motion_feedrate_mm_min"] == 3000
-    assert poses["approach_height"] == 60
+    assert poses["approach_height"] == 40
     assert poses["pick_tool_axis_approach"] is True
-    assert poses["place_tool_axis_approach"] is False
+    assert poses["place_tool_axis_approach"] is True
     assert poses["pick"] == {
         "x": 279.674, "y": 9.985, "z": 100.666,
         "rx": 0.0, "ry": -30.009, "rz": 0.0,
     }
-    assert poses["pick_approach"]["x"] == pytest.approx(249.6658, abs=0.01)
-    assert poses["pick_approach"]["z"] == pytest.approx(152.6228, abs=0.01)
+    assert poses["pick_approach"]["x"] == pytest.approx(259.6685588487)
+    assert poses["pick_approach"]["y"] == pytest.approx(9.985)
+    assert poses["pick_approach"]["z"] == pytest.approx(135.3038741314)
     assert poses["place"] == {
-        "x": -1.404, "y": -201.536, "z": 229.158,
-        "rx": -90.0, "ry": 0.0, "rz": 0.0,
+        "x": 78.666, "y": -131.486, "z": 238.21,
+        "rx": -29.991, "ry": 0.0, "rz": 0.0,
     }
-    assert poses["place_approach"]["z"] == pytest.approx(289.158)
+    assert poses["place_approach"]["x"] == pytest.approx(78.666)
+    assert poses["place_approach"]["y"] == pytest.approx(-111.4914416448)
+    assert poses["place_approach"]["z"] == pytest.approx(272.8541573167)
     assert steps[3].pump is True and steps[7].pump is False
 
 
@@ -52,7 +55,7 @@ def test_nonfinite_pose_and_invalid_fixed_settings_rejected(tmp_path):
     document["pick"]["x"] = 277.653
     document["approach_height_mm"] = 50
     bad.write_text(yaml.safe_dump(document), encoding="utf-8")
-    with pytest.raises(ValueError, match="exactly 60"):
+    with pytest.raises(ValueError, match="exactly 40"):
         load_fixed_plan(str(bad))
 
 

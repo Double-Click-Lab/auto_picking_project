@@ -9,22 +9,20 @@ or `/mirobot/status`, and it never controls the camera or linear motor.
 
 The plan is loaded once from `config/fixed_robot_plan.yaml`. Units follow the
 existing Mirobot controller: XYZ in millimetres and RX/RY/RZ in degrees.
-PICK approaches 60 mm along the tool axis, while PLACE approaches vertically
-by 60 mm in Z (`pick_tool_axis_approach: true`,
-`place_tool_axis_approach: false`). Feedrate is 3000 mm/min. The fixed
-coordinates match the supervised teach-terminal plan. The executed sequence
-is always:
+PICK and PLACE each approach 40 mm along their tool axes
+(`pick_tool_axis_approach: true`, `place_tool_axis_approach: true`). Feedrate
+is 3000 mm/min. The fixed coordinates match the final supervised
+teach-terminal plan. The executed sequence is always:
 
 | Pose | X (mm) | Y (mm) | Z (mm) | RX (deg) | RY (deg) | RZ (deg) |
 |---|---:|---:|---:|---:|---:|---:|
 | HOME | 198.670 | 0.000 | 230.720 | 0.000 | 0.000 | 0.000 |
 | PICK | 279.674 | 9.985 | 100.666 | 0.000 | -30.009 | 0.000 |
-| PLACE | -1.404 | -201.536 | 229.158 | -90.000 | 0.000 | 0.000 |
+| PLACE | 78.666 | -131.486 | 238.210 | -29.991 | 0.000 | 0.000 |
 
-PICK_APPROACH uses the PICK RPY orientation and retracts along its tool axis;
-PLACE_APPROACH keeps the PLACE RPY orientation and adds 60 mm to Z. The real
-controller configuration must contain both each contact pose and its derived
-approach pose.
+PICK_APPROACH and PLACE_APPROACH keep their contact RPY orientations and
+retract 40 mm along each tool axis. The real controller configuration must
+contain both contact poses and their derived approach poses.
 
 1. Move to configured HOME coordinates.
 2. Move to PICK_APPROACH.
@@ -55,8 +53,7 @@ matching the fixed-plan HOME. Approach directions are selected independently
 by the fixed plan, not by the legacy controller setting.
 The workspace limits must match the separately verified real controller
 configuration; the adapter rejects any fixed contact or approach pose outside
-those limits.
-For the currently verified setup, the controller configuration must use:
+those limits. For the currently verified setup, use:
 
 ```yaml
 workspace_bounds:

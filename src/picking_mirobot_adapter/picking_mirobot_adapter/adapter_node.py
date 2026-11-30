@@ -40,7 +40,7 @@ AXES = ("x", "y", "z", "rx", "ry", "rz")
 
 
 def load_fixed_plan(path, workspace_bounds=None):
-    """Load the plan and derive independent 60 mm PICK/PLACE approaches."""
+    """Load the plan and derive independent 40 mm PICK/PLACE approaches."""
     with open(path, "r", encoding="utf-8") as stream:
         document = yaml.safe_load(stream)
     if not isinstance(document, dict):
@@ -72,8 +72,8 @@ def load_fixed_plan(path, workspace_bounds=None):
         poses[name] = checked
     height = document.get("approach_height_mm")
     if (isinstance(height, bool) or not isinstance(height, (int, float))
-            or not math.isfinite(height) or height != 60):
-        raise ValueError("fixed plan approach_height_mm must be exactly 60")
+            or not math.isfinite(height) or height != 40):
+        raise ValueError("fixed plan approach_height_mm must be exactly 40")
     poses["approach_height"] = float(height)
     plan_poses = positions(poses["home"], poses["pick"], poses["place"],
                            poses["approach_height"], tool_axis=False)
